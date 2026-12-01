@@ -180,15 +180,13 @@ async function applyStorageState(value, epoch, requestSequence) {
       searchStatus.textContent = 'データが更新されました。検索をやり直してください。';
     }
     if (generationChanged) {
-      isTranslating = false;
-      currentManualTargetId = null;
+      resetTranslationState();
       currentArticleIndex = 0;
       activeBlockIndex = -1;
       detailCache.clear();
       activeSearchId = null;
       activeSearchJobId = null;
       searchEpoch++;
-      resetTranslateButtons();
       if (searchInput) searchInput.value = '';
       if (categoryFilter) categoryFilter.value = 'all';
       if (statusFilter) statusFilter.value = 'all';
@@ -196,7 +194,7 @@ async function applyStorageState(value, epoch, requestSequence) {
     }
     populateMonthSelector();
     if (['monthly', 'empty'].includes(value.format) && !value.recovery && !value.progress && !value.externallyChanged && !value.initializationError) {
-      await loadArticlePage(false, selectedId);
+      await loadArticlePage(false, selectedId, !generationChanged);
     } else {
       allArticles = [];
       filteredArticles = [];
@@ -208,8 +206,7 @@ async function applyStorageState(value, epoch, requestSequence) {
     }
   }
   if (storageState !== value || epoch !== dataEpoch) return false;
-  if (btnTranslateHeader && unavailable) btnTranslateHeader.disabled = true;
-  else if (btnTranslateHeader && !isTranslating) btnTranslateHeader.disabled = filteredArticles.length === 0;
+  updateTranslateButtons();
   return true;
 }
 
@@ -357,11 +354,12 @@ function applyFilters(preserveArticleId = null) {
   void loadArticlePage(false, preserveArticleId);
 }
 
-async function loadArticlePage(append = false, preserveArticleId = null) {
+async function loadArticlePage(append = false, preserveArticleId = null, preserveView = false) {
   if (!storageState || storageChanging) return;
   const epoch = append ? listEpoch : ++listEpoch;
   const generation = storageState.storageGeneration;
   const revision = storageState.dataRevision;
+  const loadedCount = filteredArticles.length;
   const params = new URLSearchParams({
     period: periodSelector?.value || 'recent',
     category: categoryFilter?.value || 'all', status: statusFilter?.value || 'all'
@@ -370,16 +368,31 @@ async function loadArticlePage(append = false, preserveArticleId = null) {
   if (activeSearchId) params.set('searchId', activeSearchId);
   if (btnMoreArticles) btnMoreArticles.disabled = true;
   try {
-    const res = await fetch(`/api/articles?${params}`);
-    const value = await res.json();
-    if (!res.ok) throw new Error(value.error || `HTTP ${res.status}`);
-    requireVersion(value);
-    if (epoch !== listEpoch || generation !== storageState.storageGeneration ||
-        revision !== value.dataRevision || value.storageGeneration !== generation) return;
-    if (!Array.isArray(value.articles) || value.articles.some(article => Object.hasOwn(article, 'blocks'))) {
-      throw new Error('一覧APIが不正な要約を返しました。');
-    }
-    allArticles = append ? [...allArticles, ...value.articles] : value.articles;
+    let value;
+    const articles = [];
+    do {
+      const res = await fetch(`/api/articles?${params}`);
+      value = await res.json();
+      if (!res.ok) throw new Error(value.error || `HTTP ${res.status}`);
+      requireVersion(value);
+      if (epoch !== listEpoch || generation !== storageState.storageGeneration ||
+          revision !== storageState.dataRevision ||
+          revision !== value.dataRevision || value.storageGeneration !== generation) return;
+      if (!Array.isArray(value.articles) || value.articles.some(article => Object.hasOwn(article, 'blocks'))) {
+        throw new Error('一覧APIが不正な要約を返しました。');
+      }
+      articles.push(...value.articles);
+      const selectedId = filteredArticles[currentArticleIndex]?.id;
+      if (append || !preserveView || !value.nextCursor ||
+          (articles.length >= loadedCount && (!selectedId || articles.some(article => article.id === selectedId)))) break;
+      params.set('cursor', value.nextCursor);
+    } while (true);
+
+    // Navigation remains available while pages reload; preserve the latest selection.
+    const previousIndex = currentArticleIndex;
+    const selectedId = preserveView ? filteredArticles[previousIndex]?.id : preserveArticleId;
+    const sameArticle = preserveView && articles.some(article => article.id === selectedId);
+    allArticles = append ? [...allArticles, ...articles] : articles;
     filteredArticles = allArticles;
     periodArticles = allArticles;
     nextArticleCursor = value.nextCursor;
@@ -390,13 +403,17 @@ async function loadArticlePage(append = false, preserveArticleId = null) {
     updateStats();
     if (btnMoreArticles) btnMoreArticles.hidden = !nextArticleCursor;
     if (filteredArticles.length) {
-      const selected = preserveArticleId ? filteredArticles.findIndex(article => article.id === preserveArticleId) : 0;
-      if (!append) await selectArticle(Math.max(0, selected));
-    } else renderEmptyState();
+      const selected = selectedId ? filteredArticles.findIndex(article => article.id === selectedId) : 0;
+      const fallback = preserveView ? Math.min(previousIndex, filteredArticles.length - 1) : 0;
+      if (!append) await selectArticle(selected < 0 ? fallback : selected, sameArticle);
+    } else {
+      currentArticleIndex = 0;
+      renderEmptyState();
+    }
   } catch (error) {
     if (epoch !== listEpoch || generation !== storageState?.storageGeneration) return;
     setStorageStatus(`一覧を取得できませんでした: ${error.message}`, true);
-    if (append) { nextArticleCursor = null; await loadArticlePage(false); }
+    if (append) { nextArticleCursor = null; await loadArticlePage(false, null, true); }
   } finally { if (btnMoreArticles) btnMoreArticles.disabled = false; }
 }
 
@@ -448,7 +465,7 @@ function renderSidebarList() {
 }
 
 // Select Article by Index in filtered list
-async function selectArticle(index) {
+async function selectArticle(index, preservePosition = false) {
   if (index >= filteredArticles.length && nextArticleCursor) {
     const selected = filteredArticles[currentArticleIndex]?.id;
     await loadArticlePage(true, selected);
@@ -463,7 +480,7 @@ async function selectArticle(index) {
   });
 
   // Ensure sidebar item is in view
-  if (items[index]) {
+  if (items[index] && !preservePosition) {
     items[index].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }
 
@@ -473,10 +490,15 @@ async function selectArticle(index) {
   btnNext.disabled = index === filteredArticles.length - 1 && !nextArticleCursor;
 
   const target = filteredArticles[index];
+  updateTranslateButtons();
   const epoch = ++detailEpoch;
   const generation = storageState.storageGeneration;
   const revision = storageState.dataRevision;
-  blocksContainer.textContent = '本文を読み込んでいます…';
+  if (!preservePosition) {
+    blocksContainer.textContent = '本文を読み込んでいます…';
+    articleBodyWrapper.scrollTop = 0;
+    setActiveBlock(-1);
+  }
   artTitleEn.textContent = target.title;
   artTitleJa.textContent = target.titleJa;
   try {
@@ -494,21 +516,23 @@ async function selectArticle(index) {
     detailCache.delete(key);
     detailCache.set(key, article);
     while (detailCache.size > 3) detailCache.delete(detailCache.keys().next().value);
+    const scrollTop = articleBodyWrapper.scrollTop;
+    const blockIndex = activeBlockIndex;
     renderArticle(article);
+    if (preservePosition) {
+      setActiveBlock(blockIndex, false);
+      articleBodyWrapper.scrollTop = scrollTop;
+    }
   } catch (error) {
     if (epoch === detailEpoch) {
       blocksContainer.textContent = `本文を読み込めませんでした: ${error.message}`;
       setStorageStatus(error.message, true);
     }
   }
-
-  // Scroll reader to top
-  articleBodyWrapper.scrollTop = 0;
-  setActiveBlock(-1);
 }
 
 // Set Active Block Index (-1 to clear)
-function setActiveBlock(index) {
+function setActiveBlock(index, scroll = true) {
   const rows = blocksContainer.querySelectorAll('.bilingual-row');
   if (rows.length === 0) {
     activeBlockIndex = -1;
@@ -523,7 +547,7 @@ function setActiveBlock(index) {
     r.classList.toggle('active-block', idx === activeBlockIndex);
   });
 
-  if (activeBlockIndex >= 0 && rows[activeBlockIndex]) {
+  if (scroll && activeBlockIndex >= 0 && rows[activeBlockIndex]) {
     rows[activeBlockIndex].scrollIntoView({ block: 'center', behavior: 'smooth' });
   }
 }
@@ -572,29 +596,9 @@ function renderArticle(art) {
     artStatusBadge.className = 'badge status-translated';
     artStatusBadge.textContent = '対訳あり';
     untranslatedAlert.innerHTML = '';
-    if (btnTranslateHeader) {
-      btnTranslateHeader.classList.remove('loading');
-      btnTranslateHeader.disabled = false;
-      btnTranslateHeader.innerHTML = `
-        <span class="translate-icon">🔄</span>
-        <span class="translate-label">再翻訳</span>
-        <span class="kb-key" style="font-size: 0.7rem; padding: 1px 4px; border-color: rgba(255,255,255,0.3);">T</span>
-      `;
-      btnTranslateHeader.title = 'AI対訳を再生成 (ショートカット: T)';
-    }
   } else {
     artStatusBadge.className = 'badge status-untranslated';
     artStatusBadge.textContent = '原文のみ';
-    if (btnTranslateHeader) {
-      btnTranslateHeader.classList.remove('loading');
-      btnTranslateHeader.disabled = false;
-      btnTranslateHeader.innerHTML = `
-        <span class="translate-icon">🌐</span>
-        <span class="translate-label">日本語訳を生成</span>
-        <span class="kb-key" style="font-size: 0.7rem; padding: 1px 4px; border-color: rgba(255,255,255,0.3);">T</span>
-      `;
-      btnTranslateHeader.title = 'AI対訳を生成 (ショートカット: T)';
-    }
     untranslatedAlert.innerHTML = `
       <div class="untranslated-banner" style="display:flex; justify-content:space-between; align-items:center;">
         <div>
@@ -611,6 +615,7 @@ function renderArticle(art) {
       btnBanner.onclick = () => requestTranslateArticle();
     }
   }
+  updateTranslateButtons();
 
   // Render Blocks
   blocksContainer.innerHTML = '';
@@ -739,6 +744,7 @@ async function closeStorageComparison() {
   const preview = storagePreview;
   storagePreview = null;
   storageDialog.close();
+  updateTranslateButtons();
   btnSaveStorage.focus();
   if (preview) {
     try { await postApi('/api/storage/cancel', { token: preview.token }); }
@@ -785,21 +791,51 @@ async function reloadStorage() {
 }
 
 // Translate Article via Background Queue (Priority Interrupt)
-let isTranslating = false;
-let currentManualTargetId = null;
+const manualTranslationRequests = new Map();
+let translationLifecycle = 0;
+let queueMutationEpoch = 0;
 let queuePollTimer = null;
 let lastRefreshTime = 0;
 let latestQueueStatus = null;
 
-function resetTranslateButtons() {
-  if (btnTranslateHeader) {
-    btnTranslateHeader.classList.remove('loading');
-    btnTranslateHeader.disabled = false;
-    btnTranslateHeader.innerHTML = `
-      <span class="translate-icon">🌐</span>
-      <span class="translate-label">日本語訳を生成</span>
+function resetTranslationState() {
+  translationLifecycle++;
+  queueMutationEpoch++;
+  manualTranslationRequests.clear();
+  latestQueueStatus = null;
+}
+
+function translationState(articleId) {
+  if (manualTranslationRequests.get(articleId)?.sending) return 'sending';
+  if (latestQueueStatus?.currentTask?.articleId === articleId) return 'processing';
+  if (manualTranslationRequests.has(articleId) || latestQueueStatus?.queuedArticleIds.includes(articleId)) return 'queued';
+  return null;
+}
+
+function translationUnavailable() {
+  return !storageState || storageChanging || storageDialog?.open || storageState.externallyChanged ||
+    Boolean(storageState.recovery || storageState.switchRecovery) ||
+    !['monthly', 'empty'].includes(storageState.format) || Boolean(storageState.progress) ||
+    storageState.restartRequired || storageState.initializationError;
+}
+
+function updateTranslateButtons() {
+  const article = filteredArticles[currentArticleIndex];
+  const state = article && translationState(article.id);
+  const label = state === 'sending' ? 'キューへ追加中...' :
+    state === 'processing' ? '翻訳中...' : state === 'queued' ? '翻訳待機中' :
+    article?.translated ? '再翻訳' : '日本語訳を生成';
+  const icon = state ? '⚡' : article?.translated ? '🔄' : '🌐';
+  for (const button of [btnTranslateHeader, document.getElementById('btn-translate-banner')]) {
+    if (!button) continue;
+    button.classList.toggle('loading', Boolean(state));
+    button.disabled = !article || Boolean(state) || Boolean(translationUnavailable());
+    button.innerHTML = `
+      <span class="translate-icon">${icon}</span>
+      <span class="translate-label">${label}</span>
       <span class="kb-key" style="font-size: 0.7rem; padding: 1px 4px; border-color: rgba(255,255,255,0.3);">T</span>
     `;
+    button.title = state ? label : `AI対訳を${article?.translated ? '再生成' : '生成'} (ショートカット: T)`;
   }
 }
 
@@ -867,6 +903,7 @@ function updateQueueUI(status) {
 
 async function checkQueueStatus() {
   const epoch = dataEpoch;
+  const mutationEpoch = queueMutationEpoch;
   const requestSequence = ++queueRequestSequence;
   try {
     const res = await fetch('/api/queue/status');
@@ -874,30 +911,32 @@ async function checkQueueStatus() {
     const status = requireVersion(await res.json());
     if (!Number.isInteger(status.sequence) || typeof status.storageGeneration !== 'string' ||
         typeof status.isProcessing !== 'boolean' || !Number.isInteger(status.queueLength) ||
-        !Array.isArray(status.queue)) {
+        !Array.isArray(status.queue) || !Array.isArray(status.queuedArticleIds) ||
+        status.queuedArticleIds.length !== status.queueLength ||
+        status.queuedArticleIds.some(id => typeof id !== 'string')) {
       throw new Error('キューAPIの応答が不正です。/restart-session 後に開き直してください。');
     }
-    if (epoch !== dataEpoch || requestSequence < appliedQueueSequence ||
+    if (epoch !== dataEpoch || mutationEpoch !== queueMutationEpoch || requestSequence < appliedQueueSequence ||
         (storageState && status.sequence < storageState.sequence)) return;
     appliedQueueSequence = requestSequence;
     if (status.storageGeneration !== storageState?.storageGeneration ||
         status.dataRevision !== storageState?.dataRevision) {
       await loadData();
     }
-    if (epoch !== dataEpoch || status.storageGeneration !== storageState?.storageGeneration) return;
+    if (epoch !== dataEpoch || mutationEpoch !== queueMutationEpoch || requestSequence < appliedQueueSequence ||
+        status.storageGeneration !== storageState?.storageGeneration ||
+        status.dataRevision !== storageState?.dataRevision) return;
     latestQueueStatus = status;
-    updateQueueUI(status);
-    if (status.lastError) setStorageStatus(`翻訳エラー: ${status.lastError}`, true);
-    if (isTranslating && status.currentTask?.articleId !== currentManualTargetId &&
-        !status.queue.some(task => task.articleId === currentManualTargetId)) {
-      isTranslating = false;
-      currentManualTargetId = null;
-      resetTranslateButtons();
+    for (const [id, request] of manualTranslationRequests) {
+      if (!request.sending) manualTranslationRequests.delete(id);
     }
+    updateQueueUI(status);
+    updateTranslateButtons();
+    if (status.lastError) setStorageStatus(`翻訳エラー: ${status.lastError}`, true);
     // Also discover external file changes and settings left by other Canvas panels.
     await refreshArticlesData();
   } catch (err) {
-    if (epoch !== dataEpoch || requestSequence < appliedQueueSequence) return;
+    if (epoch !== dataEpoch || mutationEpoch !== queueMutationEpoch || requestSequence < appliedQueueSequence) return;
     setStorageStatus(`状態を取得できませんでした: ${err.message}`, true);
   }
 }
@@ -924,43 +963,33 @@ function stopQueuePolling() {
 }
 
 async function requestTranslateArticle() {
-  if (isTranslating || storageChanging || storageDialog?.open) return;
+  if (translationUnavailable()) return;
   const currentArt = filteredArticles[currentArticleIndex];
-  if (!currentArt) return;
+  if (!currentArt || translationState(currentArt.id)) return;
   const generation = storageState?.storageGeneration;
-
-  isTranslating = true;
-  currentManualTargetId = currentArt.id;
-
-  if (btnTranslateHeader) {
-    btnTranslateHeader.classList.add('loading');
-    btnTranslateHeader.disabled = true;
-    btnTranslateHeader.innerHTML = `
-      <span class="translate-icon">⚡</span>
-      <span class="translate-label">割り込み処理中...</span>
-    `;
-  }
-  const btnBanner = document.getElementById('btn-translate-banner');
-  if (btnBanner) {
-    btnBanner.classList.add('loading');
-    btnBanner.disabled = true;
-    btnBanner.innerHTML = `⚡ 最優先で割り込み翻訳中...`;
-  }
+  const lifecycle = translationLifecycle;
+  const request = { sending: true };
+  manualTranslationRequests.set(currentArt.id, request);
+  queueMutationEpoch++;
+  updateTranslateButtons();
 
   try {
     await postApi(`/api/articles/${encodeURIComponent(currentArt.id)}/request-translate`, storageRequest());
-    if (generation !== storageState?.storageGeneration) return;
-
+    if (generation !== storageState?.storageGeneration || lifecycle !== translationLifecycle) return;
+    request.sending = false;
+    // Polls started before this POST completed cannot acknowledge its registration.
+    queueMutationEpoch++;
+    updateTranslateButtons();
     startQueuePolling();
     checkQueueStatus();
 
   } catch (err) {
-    if (generation !== storageState?.storageGeneration) return;
+    if (generation !== storageState?.storageGeneration || lifecycle !== translationLifecycle) return;
     console.error('Translation error:', err);
     alert(`翻訳リクエストエラー: ${err.message}`);
-    isTranslating = false;
-    currentManualTargetId = null;
-    resetTranslateButtons();
+    manualTranslationRequests.delete(currentArt.id);
+    queueMutationEpoch++;
+    updateTranslateButtons();
   }
 }
 
@@ -1042,13 +1071,16 @@ async function toggleQueuePause() {
 
 async function cancelQueue() {
   if (!confirm('翻訳キューを中止し、遅延結果を無効にしますか？ Copilot上での生成自体は停止しません。')) return;
+  const generation = storageState?.storageGeneration;
+  const lifecycle = translationLifecycle;
   try {
     await postApi('/api/queue/clear', { storageGeneration: storageState?.storageGeneration });
-    isTranslating = false;
-    currentManualTargetId = null;
-    resetTranslateButtons();
+    if (generation !== storageState?.storageGeneration || lifecycle !== translationLifecycle) return;
+    resetTranslationState();
+    updateTranslateButtons();
     checkQueueStatus();
   } catch (err) {
+    if (generation !== storageState?.storageGeneration || lifecycle !== translationLifecycle) return;
     setStorageStatus(`中止できませんでした: ${err.message}`, true);
   }
 }
