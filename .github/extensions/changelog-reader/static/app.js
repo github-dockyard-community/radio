@@ -3,6 +3,8 @@ let allArticles = [];
 let periodArticles = [];
 let filteredArticles = [];
 let currentArticleIndex = 0;
+let currentArticleId = null;
+let currentArticleSummary = null;
 let currentMode = 'side'; // 'side' | 'interleaved' | 'ja' | 'en'
 let activeBlockIndex = -1; // -1 means no block selected
 let storageState = null;
@@ -134,7 +136,7 @@ async function applyStorageState(value, epoch, requestSequence) {
   const changed = generationChanged || storageState?.dataRevision !== value.dataRevision ||
     storageState?.initializationError !== value.initializationError ||
     storageState?.format !== value.format || Boolean(storageState?.progress) !== Boolean(value.progress);
-  const selectedId = generationChanged ? null : filteredArticles[currentArticleIndex]?.id;
+  const selectedId = generationChanged ? null : currentArticleId;
   storageState = value;
   if (storageDirectory && generationChanged) storageDirectory.value = value.dataDirectory;
   if (useAutoEfficiencyCheckbox && !useAutoEfficiencyCheckbox.disabled) useAutoEfficiencyCheckbox.checked = value.useAutoEfficiency;
@@ -182,6 +184,8 @@ async function applyStorageState(value, epoch, requestSequence) {
     if (generationChanged) {
       resetTranslationState();
       currentArticleIndex = 0;
+      currentArticleId = null;
+      currentArticleSummary = null;
       activeBlockIndex = -1;
       detailCache.clear();
       activeSearchId = null;
@@ -359,18 +363,22 @@ async function loadArticlePage(append = false, preserveArticleId = null, preserv
   const epoch = append ? listEpoch : ++listEpoch;
   const generation = storageState.storageGeneration;
   const revision = storageState.dataRevision;
+  const refreshing = !append && (preserveView || Boolean(preserveArticleId));
+  const keepCount = refreshing ? allArticles.length : 0;
   const loadedCount = filteredArticles.length;
-  const params = new URLSearchParams({
+  const baseParams = new URLSearchParams({
     period: periodSelector?.value || 'recent',
     category: categoryFilter?.value || 'all', status: statusFilter?.value || 'all'
   });
-  if (append && nextArticleCursor) params.set('cursor', nextArticleCursor);
-  if (activeSearchId) params.set('searchId', activeSearchId);
+  if (activeSearchId) baseParams.set('searchId', activeSearchId);
   if (btnMoreArticles) btnMoreArticles.disabled = true;
   try {
+    let articles = append ? [...allArticles] : [];
+    let cursor = append ? nextArticleCursor : null;
     let value;
-    const articles = [];
     do {
+      const params = new URLSearchParams(baseParams);
+      if (cursor) params.set('cursor', cursor);
       const res = await fetch(`/api/articles?${params}`);
       value = await res.json();
       if (!res.ok) throw new Error(value.error || `HTTP ${res.status}`);
@@ -381,33 +389,87 @@ async function loadArticlePage(append = false, preserveArticleId = null, preserv
       if (!Array.isArray(value.articles) || value.articles.some(article => Object.hasOwn(article, 'blocks'))) {
         throw new Error('一覧APIが不正な要約を返しました。');
       }
-      articles.push(...value.articles);
-      const selectedId = filteredArticles[currentArticleIndex]?.id;
-      if (append || !preserveView || !value.nextCursor ||
-          (articles.length >= loadedCount && (!selectedId || articles.some(article => article.id === selectedId)))) break;
-      params.set('cursor', value.nextCursor);
+      articles = [...articles, ...value.articles];
+      cursor = value.nextCursor;
+      const selectedId = preserveView
+        ? currentArticleId || filteredArticles[currentArticleIndex]?.id
+        : preserveArticleId;
+      const loadedEnough = articles.length >= (refreshing ? keepCount : loadedCount);
+      const selectionFound = !selectedId || articles.some(article => article.id === selectedId);
+      if (preserveView && selectedId && loadedEnough && !selectionFound && !activeSearchId) {
+        const response = await fetch(`/api/articles/${encodeURIComponent(selectedId)}`);
+        const detail = await response.json();
+        if (!response.ok) throw new Error(detail.error || `HTTP ${response.status}`);
+        requireVersion(detail);
+        if (epoch !== listEpoch || generation !== storageState.storageGeneration ||
+            revision !== storageState.dataRevision || detail.dataRevision !== revision ||
+            detail.storageGeneration !== generation) return;
+        if (!detail.article || detail.article.id !== selectedId) {
+          throw new Error('記事詳細APIが不正な記事を返しました。');
+        }
+        const category = categoryFilter?.value || 'all';
+        const status = statusFilter?.value || 'all';
+        const period = periodSelector?.value || 'recent';
+        const article = detail.article;
+        const excludedByCategory = category !== 'all' && article.category !== category;
+        const excludedByStatus = status === 'translated' ? !article.translated :
+          status === 'untranslated' ? article.translated : false;
+        const excludedByPeriod = period.startsWith('month:')
+          ? article.date?.slice(0, 7) !== period.slice(6)
+          : period === 'recent' && article.date < recentPeriodCutoff();
+        const key = `${generation}:${revision}:${selectedId}`;
+        detailCache.delete(key);
+        detailCache.set(key, article);
+        while (detailCache.size > 3) detailCache.delete(detailCache.keys().next().value);
+        if (currentArticleId === selectedId &&
+            (excludedByCategory || excludedByStatus || excludedByPeriod)) break;
+      }
+      if (append || !cursor || (loadedEnough && selectionFound)) break;
     } while (true);
 
-    // Navigation remains available while pages reload; preserve the latest selection.
-    const previousIndex = currentArticleIndex;
-    const selectedId = preserveView ? filteredArticles[previousIndex]?.id : preserveArticleId;
-    const sameArticle = preserveView && articles.some(article => article.id === selectedId);
-    allArticles = append ? [...allArticles, ...articles] : articles;
+    // Keep the latest selection if the user navigated while the refresh was in flight.
+    const selectedId = preserveView
+      ? currentArticleId || filteredArticles[currentArticleIndex]?.id
+      : preserveArticleId;
+    const selected = selectedId ? articles.findIndex(article => article.id === selectedId) : -1;
+    const sameArticle = preserveView && selectedId === currentArticleId;
+    allArticles = articles;
     filteredArticles = allArticles;
     periodArticles = allArticles;
     nextArticleCursor = value.nextCursor;
     listTotal = value.total;
     periodTotal = value.totalInPeriod;
     periodTranslated = value.translatedInPeriod;
+    const listScroll = articleList.scrollTop;
     renderSidebarList();
+    if (append || refreshing) articleList.scrollTop = listScroll;
     updateStats();
     if (btnMoreArticles) btnMoreArticles.hidden = !nextArticleCursor;
     if (filteredArticles.length) {
-      const selected = selectedId ? filteredArticles.findIndex(article => article.id === selectedId) : 0;
-      const fallback = preserveView ? Math.min(previousIndex, filteredArticles.length - 1) : 0;
-      if (!append) await selectArticle(selected < 0 ? fallback : selected, sameArticle);
+      if (!append) {
+        if (selected >= 0) {
+          await selectArticle(selected, { keepPosition: sameArticle });
+        } else if (preserveView && selectedId) {
+          currentArticleIndex = -1;
+          navCounter.textContent = `— / ${listTotal}`;
+          btnPrev.disabled = true;
+          btnNext.disabled = false;
+          await loadArticleDetail(currentArticleSummary || { id: selectedId }, true);
+        } else {
+          await selectArticle(0);
+        }
+      }
+    } else if (preserveView && selectedId) {
+      currentArticleIndex = -1;
+      navCounter.textContent = `— / ${listTotal}`;
+      btnPrev.disabled = true;
+      btnNext.disabled = true;
+      articleList.innerHTML = '<li class="article-list-item">該当する記事はありません。</li>';
+      await loadArticleDetail(currentArticleSummary || { id: selectedId }, true);
     } else {
       currentArticleIndex = 0;
+      currentArticleId = null;
+      currentArticleSummary = null;
       renderEmptyState();
     }
   } catch (error) {
@@ -415,6 +477,14 @@ async function loadArticlePage(append = false, preserveArticleId = null, preserv
     setStorageStatus(`一覧を取得できませんでした: ${error.message}`, true);
     if (append) { nextArticleCursor = null; await loadArticlePage(false, null, true); }
   } finally { if (btnMoreArticles) btnMoreArticles.disabled = false; }
+}
+
+function recentPeriodCutoff() {
+  const now = new Date();
+  const year = now.getFullYear(), month = now.getMonth();
+  return (now.getDate() <= 15
+    ? new Date(Date.UTC(year, month - 1, 15))
+    : new Date(Date.UTC(year, month, 0))).toISOString().slice(0, 10);
 }
 
 function updateStats() {
@@ -465,13 +535,16 @@ function renderSidebarList() {
 }
 
 // Select Article by Index in filtered list
-async function selectArticle(index, preservePosition = false) {
+// keepPosition: re-render the open article in place (no scrolling, no loading placeholder).
+async function selectArticle(index, { keepPosition = false } = {}) {
+  const scrollToArticle = !keepPosition;
   if (index >= filteredArticles.length && nextArticleCursor) {
-    const selected = filteredArticles[currentArticleIndex]?.id;
-    await loadArticlePage(true, selected);
+    await loadArticlePage(true, currentArticleId);
   }
   if (index < 0 || index >= filteredArticles.length) return;
   currentArticleIndex = index;
+  currentArticleId = filteredArticles[index].id;
+  currentArticleSummary = filteredArticles[index];
 
   // Update sidebar active item
   const items = articleList.querySelectorAll('.article-list-item');
@@ -480,7 +553,7 @@ async function selectArticle(index, preservePosition = false) {
   });
 
   // Ensure sidebar item is in view
-  if (items[index] && !preservePosition) {
+  if (scrollToArticle && items[index]) {
     items[index].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }
 
@@ -494,13 +567,21 @@ async function selectArticle(index, preservePosition = false) {
   const epoch = ++detailEpoch;
   const generation = storageState.storageGeneration;
   const revision = storageState.dataRevision;
-  if (!preservePosition) {
+  if (!keepPosition) {
+    blocksContainer.textContent = '本文を読み込んでいます…';
+    artTitleEn.textContent = target.title;
+    artTitleJa.textContent = target.titleJa;
+  }
+  await loadArticleDetail(target, keepPosition, epoch, generation, revision);
+}
+
+async function loadArticleDetail(target, keepPosition = false, epoch = ++detailEpoch,
+    generation = storageState.storageGeneration, revision = storageState.dataRevision) {
+  if (!keepPosition) {
     blocksContainer.textContent = '本文を読み込んでいます…';
     articleBodyWrapper.scrollTop = 0;
     setActiveBlock(-1);
   }
-  artTitleEn.textContent = target.title;
-  artTitleJa.textContent = target.titleJa;
   try {
     const key = `${generation}:${revision}:${target.id}`;
     let article = detailCache.get(key);
@@ -518,17 +599,20 @@ async function selectArticle(index, preservePosition = false) {
     while (detailCache.size > 3) detailCache.delete(detailCache.keys().next().value);
     const scrollTop = articleBodyWrapper.scrollTop;
     const blockIndex = activeBlockIndex;
+    currentArticleSummary = article;
     renderArticle(article);
-    if (preservePosition) {
+    if (keepPosition) {
       setActiveBlock(blockIndex, false);
       articleBodyWrapper.scrollTop = scrollTop;
     }
   } catch (error) {
     if (epoch === detailEpoch) {
-      blocksContainer.textContent = `本文を読み込めませんでした: ${error.message}`;
+      if (!keepPosition) blocksContainer.textContent = `本文を読み込めませんでした: ${error.message}`;
       setStorageStatus(error.message, true);
     }
+    return;
   }
+  updateTranslateButtons();
 }
 
 // Set Active Block Index (-1 to clear)
@@ -820,7 +904,9 @@ function translationUnavailable() {
 }
 
 function updateTranslateButtons() {
-  const article = filteredArticles[currentArticleIndex];
+  const article = currentArticleIndex < 0
+    ? currentArticleSummary
+    : filteredArticles[currentArticleIndex];
   const state = article && translationState(article.id);
   const label = state === 'sending' ? 'キューへ追加中...' :
     state === 'processing' ? '翻訳中...' : state === 'queued' ? '翻訳待機中' :
@@ -964,7 +1050,9 @@ function stopQueuePolling() {
 
 async function requestTranslateArticle() {
   if (translationUnavailable()) return;
-  const currentArt = filteredArticles[currentArticleIndex];
+  const currentArt = currentArticleIndex < 0
+    ? currentArticleSummary
+    : filteredArticles[currentArticleIndex];
   if (!currentArt || translationState(currentArt.id)) return;
   const generation = storageState?.storageGeneration;
   const lifecycle = translationLifecycle;
@@ -1109,7 +1197,7 @@ function setupEvents() {
   };
   if (btnSearch) btnSearch.onclick = () => runSearch();
   if (btnCancelSearch) btnCancelSearch.onclick = () => cancelSearch();
-  if (btnMoreArticles) btnMoreArticles.onclick = () => loadArticlePage(true, filteredArticles[currentArticleIndex]?.id);
+  if (btnMoreArticles) btnMoreArticles.onclick = () => loadArticlePage(true, currentArticleId);
   categoryFilter.onchange = () => applyFilters();
   statusFilter.onchange = () => applyFilters();
 

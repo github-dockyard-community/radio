@@ -739,28 +739,64 @@ test('background refresh follows shifted articles across fresh cursors instead o
   await vm.runInContext('applyStorageState(next, dataEpoch, ++dataRequestSequence)', ui.context);
   assert.equal(ui.drawn.at(-1).id, '49');
   assert.equal(vm.runInContext('currentArticleIndex', ui.context), 50);
-  assert.match(requests[1], /cursor=new-cursor/);
+  assert.match(requests.filter(url => url.startsWith('/api/articles?'))[1], /cursor=new-cursor/);
 });
 
-test('a translated article removed by the status filter selects its neighbor, not the first article', async () => {
+test('a translated article removed by the status filter stays open and reloads in place', async () => {
   for (const index of [2, 3]) {
     const before = ['A', 'B', 'C', 'D'].map(id => ({ id, title: id }));
     const after = before.filter((_, position) => position !== index);
     const state = uiState({ dataRevision: 'next', sequence: 1 });
     const ui = uiHarness(async url => url.startsWith('/api/articles?')
       ? Response.json({ ...state, articles: after, total: 3, totalInPeriod: 4, translatedInPeriod: 1, nextCursor: null })
-      : Response.json({ ...state, article: { id: url.split('/').at(-1) } }));
+      : Response.json({ ...state, article: { id: url.split('/').at(-1), translated: true } }));
     ui.context.initial = uiState();
     ui.context.next = state;
     ui.context.before = before;
     ui.context.index = index;
-    vm.runInContext('storageState = initial; filteredArticles = before; currentArticleIndex = index;', ui.context);
+    vm.runInContext('storageState = initial; filteredArticles = before; currentArticleIndex = index; currentArticleId = before[index].id; currentArticleSummary = before[index];', ui.context);
     ui.elements.get('status-filter').value = 'untranslated';
     ui.elements.get('article-body-wrapper').scrollTop = 640;
     await vm.runInContext('applyStorageState(next, dataEpoch, ++dataRequestSequence)', ui.context);
-    assert.equal(ui.drawn.at(-1).id, index === 2 ? 'D' : 'C');
-    assert.equal(ui.elements.get('article-body-wrapper').scrollTop, 0);
+    assert.equal(ui.drawn.at(-1).id, before[index].id);
+    assert.equal(ui.drawn.at(-1).translated, true);
+    assert.equal(vm.runInContext('currentArticleIndex', ui.context), -1);
+    assert.equal(vm.runInContext('currentArticleId', ui.context), before[index].id);
+    assert.equal(ui.elements.get('article-body-wrapper').scrollTop, 640);
   }
+});
+
+test('refresh does not load every filtered page when the selected article no longer matches status', async () => {
+  const rows = Array.from({ length: 50 }, (_, index) => ({ id: `row-${index}`, title: `Row ${index}` }));
+  const listRequests = [];
+  const state = uiState({ dataRevision: 'next', sequence: 1 });
+  const ui = uiHarness(async url => {
+    if (url.startsWith('/api/articles?')) {
+      listRequests.push(url);
+      return Response.json({
+        ...state, articles: rows, total: 101, totalInPeriod: 101, translatedInPeriod: 1, nextCursor: 'next-page'
+      });
+    }
+    return Response.json({ ...state, article: { id: 'selected', translated: true } });
+  });
+  ui.context.initial = uiState();
+  ui.context.next = state;
+  ui.context.rows = rows;
+  vm.runInContext(`
+    storageState = initial;
+    allArticles = filteredArticles = [...rows.slice(0, 3), { id: 'selected', title: 'Selected' }];
+    currentArticleIndex = 3;
+    currentArticleId = 'selected';
+    currentArticleSummary = filteredArticles[3];
+  `, ui.context);
+  ui.elements.get('status-filter').value = 'untranslated';
+
+  await vm.runInContext('applyStorageState(next, dataEpoch, ++dataRequestSequence)', ui.context);
+
+  assert.equal(listRequests.length, 1);
+  assert.equal(vm.runInContext('currentArticleId', ui.context), 'selected');
+  assert.equal(vm.runInContext('currentArticleIndex', ui.context), -1);
+  assert.equal(ui.drawn.at(-1).translated, true);
 });
 
 test('a superseded detail response cannot reset the newer article reading position', async () => {
@@ -777,6 +813,66 @@ test('a superseded detail response cannot reset the newer article reading positi
   await first;
   assert.equal(ui.drawn.at(-1).id, 'B');
   assert.equal(ui.elements.get('article-body-wrapper').scrollTop, 400);
+});
+
+test('UI data refresh keeps and reloads the selected article when it leaves the active filter', async () => {
+  const h = uiHarness(async url => new Response(JSON.stringify(url.startsWith('/api/articles/')
+    ? { ...uiState({ dataRevision: 'next-rev', sequence: 1 }), article: { id: 'selected', translated: true } }
+    : {
+      ...uiState({ dataRevision: 'next-rev', sequence: 1 }),
+      articles: [],
+      total: 0, totalInPeriod: 0, translatedInPeriod: 0, nextCursor: null
+    })));
+  h.context.oldState = uiState({ dataRevision: 'old-rev' });
+  vm.runInContext(`
+    storageState = oldState;
+    filteredArticles = [{ id: 'selected', title: 'Selected', titleJa: '' }];
+    currentArticleIndex = 0;
+    currentArticleId = 'selected';
+    currentArticleSummary = filteredArticles[0];
+    articleBodyWrapper.scrollTop = 90;
+  `, h.context);
+  h.context.input = uiState({ dataRevision: 'next-rev', sequence: 1 });
+
+  await vm.runInContext('applyStorageState(input, dataEpoch, ++dataRequestSequence)', h.context);
+
+  assert.equal(vm.runInContext('currentArticleId', h.context), 'selected');
+  assert.equal(vm.runInContext('currentArticleIndex', h.context), -1);
+  assert.equal(h.drawn.at(-1).translated, true);
+  assert.equal(h.elements.get('article-body-wrapper').scrollTop, 90);
+  assert.equal(h.elements.get('nav-counter').textContent, '— / 0');
+});
+
+test('UI data refresh keeps loaded pages and re-renders the open article in place', async () => {
+  const requests = [];
+  const pages = { first: ['a0', 'a1'], second: ['a2', 'a3'] };
+  const summary = id => ({ id, title: id, titleJa: '' });
+  const h = uiHarness(async url => {
+    requests.push(url);
+    if (url.startsWith('/api/articles/')) {
+      return new Response(JSON.stringify({ ...uiState({ dataRevision: 'next-rev' }), article: { id: 'a3', translated: true } }));
+    }
+    const second = url.includes('cursor=c2');
+    return new Response(JSON.stringify({
+      ...uiState({ dataRevision: 'next-rev' }),
+      articles: (second ? pages.second : pages.first).map(summary),
+      total: 4, totalInPeriod: 4, translatedInPeriod: 1, nextCursor: second ? null : 'c2'
+    }));
+  });
+  h.context.oldState = uiState({ dataRevision: 'old-rev' });
+  h.context.articles = ['a0', 'a1', 'a2', 'a3'].map(summary);
+  vm.runInContext(`
+    storageState = oldState; filteredArticles = allArticles = articles;
+    currentArticleIndex = 3; currentArticleId = 'a3'; articleBodyWrapper.scrollTop = 120;
+  `, h.context);
+  h.context.input = uiState({ dataRevision: 'next-rev', sequence: 1 });
+
+  await vm.runInContext('applyStorageState(input, dataEpoch, ++dataRequestSequence)', h.context);
+
+  assert.equal(vm.runInContext('filteredArticles.length', h.context), 4);
+  assert.equal(vm.runInContext('currentArticleIndex', h.context), 3);
+  assert.equal(vm.runInContext('articleBodyWrapper.scrollTop', h.context), 120);
+  assert.deepEqual(h.drawn, [{ id: 'a3', translated: true }]);
 });
 
 test('UI search is explicit and refuses mutations before loading versioned state', async () => {
