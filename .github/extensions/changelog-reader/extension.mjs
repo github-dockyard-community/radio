@@ -193,13 +193,10 @@ class TranslationQueueManager {
       return true;
     }
 
-    const existingIdx = this.queue.findIndex(item => item.articleId === articleId);
+    if (this.queue.some(item => item.articleId === articleId)) return true;
 
     if (priority === "high") {
-      // 割り込み：既にキューにあれば削除して先頭に再配置、なければ先頭にunshift
-      if (existingIdx !== -1) {
-        this.queue.splice(existingIdx, 1);
-      }
+      // 新しい手動要求は先頭へ追加し、登録済み記事の順序は変えない。
       this.queue.unshift({
         articleId,
         requestId: randomUUID(),
@@ -212,20 +209,17 @@ class TranslationQueueManager {
       });
       this.totalSubmitted++;
     } else {
-      // normal: 既にキューにあれば何もしない
-      if (existingIdx === -1) {
-        this.queue.push({
-          articleId,
-          requestId: randomUUID(),
-          storageGeneration: storage.storageGeneration,
-          fingerprint: article.fingerprint,
-          month: article.month,
-          title: article.title,
-          priority: "normal",
-          enqueuedAt: Date.now()
-        });
-        this.totalSubmitted++;
-      }
+      this.queue.push({
+        articleId,
+        requestId: randomUUID(),
+        storageGeneration: storage.storageGeneration,
+        fingerprint: article.fingerprint,
+        month: article.month,
+        title: article.title,
+        priority: "normal",
+        enqueuedAt: Date.now()
+      });
+      this.totalSubmitted++;
     }
 
     this.processNext();
@@ -356,6 +350,7 @@ class TranslationQueueManager {
       currentTask: this.currentTask,
       queueLength: this.queue.length,
       queue: this.queue.slice(0, 20),
+      queuedArticleIds: this.queue.map(task => task.articleId),
       completedCount: this.completedCount,
       failedCount: this.failedCount,
       totalSubmitted: this.totalSubmitted

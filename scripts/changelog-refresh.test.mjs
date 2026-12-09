@@ -271,6 +271,69 @@ test('canceled and timed-out results are rejected, even after re-requesting the 
   assert.equal((await (await h.get('api/queue/status')).json()).completedCount, 1);
 });
 
+test('manual requests queue other articles without interrupting or duplicating existing tasks', async t => {
+  const articles = [original, ...['normal', 'B', 'C'].map(id => ({ ...original, id }))];
+  const h = await harness(t, { articles });
+  await h.post(`api/articles/${original.id}/request-translate`);
+  const requestId = h.requestId();
+  await h.post('api/queue/pause');
+  const preview = await (await h.post('api/queue/preview-batch', { period: 'all-time', order: 'oldest' })).json();
+  await h.post('api/queue/enqueue-batch', { token: preview.token });
+  const before = await (await h.get('api/queue/status')).json();
+  for (const id of [original.id, 'normal', 'B']) await h.post(`api/articles/${id}/request-translate`);
+  const after = await (await h.get('api/queue/status')).json();
+  assert.deepEqual(after.queue, before.queue);
+  assert.equal(after.totalSubmitted, before.totalSubmitted);
+  assert.equal(after.currentTask.requestId, requestId);
+  assert.equal(h.sent.length, 1);
+});
+
+test('new high priority articles run after the current task and ahead of normal tasks', async t => {
+  const normalMonth = month === '2020-01' ? '2019-01' : '2020-01';
+  const h = await harness(t, { articles: [
+    original, { ...original, id: 'normal', date: `${normalMonth}-10` },
+    { ...original, id: 'B' }, { ...original, id: 'C' }
+  ] });
+  await h.post(`api/articles/${original.id}/request-translate`);
+  const firstRequest = h.requestId();
+  const preview = await (await h.post('api/queue/preview-batch', { period: `month:${normalMonth}`, order: 'oldest' })).json();
+  await h.post('api/queue/enqueue-batch', { token: preview.token });
+  await h.post('api/articles/B/request-translate');
+  await h.post('api/articles/C/request-translate');
+  await h.post('api/articles/B/request-translate');
+  const queued = await (await h.get('api/queue/status')).json();
+  assert.equal(queued.currentTask.requestId, firstRequest);
+  assert.deepEqual(queued.queuedArticleIds, ['C', 'B', 'normal']);
+  assert.equal(queued.totalSubmitted, 4);
+  assert.equal(h.sent.length, 1);
+  await h.save(firstRequest);
+  await tick();
+  const next = await (await h.get('api/queue/status')).json();
+  assert.equal(next.currentTask.articleId, 'C');
+  assert.deepEqual(next.queuedArticleIds, ['B', 'normal']);
+  await h.save(h.requestId(), { articleId: 'C' });
+  await tick();
+  assert.equal((await (await h.get('api/queue/status')).json()).currentTask.articleId, 'B');
+  await h.save(h.requestId(), { articleId: 'B' });
+  await tick();
+  assert.equal((await (await h.get('api/queue/status')).json()).currentTask.articleId, 'normal');
+});
+
+test('queue status includes IDs beyond the twenty task preview and duplicates preserve their order', async t => {
+  const articles = Array.from({ length: 25 }, (_, index) => ({ ...original, id: `id-${index}` }));
+  const h = await harness(t, { articles });
+  await h.post('api/queue/pause');
+  const preview = await (await h.post('api/queue/preview-batch', { period: 'all-time', order: 'oldest' })).json();
+  await h.post('api/queue/enqueue-batch', { token: preview.token });
+  const before = await (await h.get('api/queue/status')).json();
+  assert.equal(before.queue.length, 20);
+  assert.equal(before.queuedArticleIds.length, 25);
+  await h.post(`api/articles/${before.queuedArticleIds[24]}/request-translate`);
+  const after = await (await h.get('api/queue/status')).json();
+  assert.deepEqual(after.queuedArticleIds, before.queuedArticleIds);
+  assert.equal(after.totalSubmitted, 25);
+});
+
 test('translation completion requires full valid blocks and durable write', async t => {
   let fail = false;
   const h = await harness(t, { overrides: {
@@ -340,11 +403,11 @@ test('switch replaces UI context immediately and rejects old-generation mutation
 });
 
 function uiHarness(fetchImpl = async () => { throw new Error('Unexpected request'); }) {
-  const elements = new Map(), drawn = [];
+  const elements = new Map(), drawn = [], alerts = [], windowListeners = new Map();
   const node = () => ({
     value: '', hidden: false, disabled: false, textContent: '', innerHTML: '', style: {}, dataset: {},
     classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } }, appendChild() {}, querySelectorAll: () => [], querySelector: () => node(),
-    scrollIntoView() {}, focus() {}, setAttribute() {}, addEventListener() {}
+    scrollIntoView() {}, focus() {}, setAttribute() {}, removeAttribute() {}, addEventListener() {}
   });
   const document = {
     getElementById(id) { if (!elements.has(id)) elements.set(id, node()); return elements.get(id); },
@@ -353,21 +416,221 @@ function uiHarness(fetchImpl = async () => { throw new Error('Unexpected request
   };
   const context = vm.createContext({
     document, URLSearchParams, console: silentConsole, setTimeout, clearTimeout, fetch: fetchImpl,
-    localStorage: { getItem() { return null; }, setItem() {} }, window: { matchMedia: () => ({ matches: false }) },
-    drawn, alert() {}, confirm: () => true
+    localStorage: { getItem() { return null; }, setItem() {} },
+    window: { matchMedia: () => ({ matches: false }), addEventListener(name, handler) { windowListeners.set(name, handler); } },
+    drawn, alert(message) { alerts.push(message); }, confirm: () => true
   });
   vm.runInContext(fs.readFileSync(appFile, 'utf8').split('// Init')[0], context);
-  vm.runInContext('renderArticle = article => drawn.push(article);', context);
+  vm.runInContext('globalThis.actualRenderArticle = renderArticle; renderArticle = article => drawn.push(article);', context);
   elements.get('period-selector').value = 'all-time';
   elements.get('category-filter').value = 'all';
   elements.get('status-filter').value = 'all';
-  return { context, elements, drawn };
+  return { context, elements, drawn, alerts, windowListeners };
 }
 const uiState = (extra = {}) => ({
   apiVersion: 3, storageGeneration: 'gen', sequence: 0, dataRevision: 'rev', dataDirectory: 'C:\\data',
   useAutoEfficiency: true, months: [], format: 'monthly', progress: null,
   summary: { file: 'C:\\data', exists: true, articleCount: 0, translatedCount: 0, oldestDate: null, newestDate: null },
   ...extra
+});
+
+const uiQueueState = (extra = {}) => ({
+  ...uiState(), isProcessing: false, isPaused: false, currentTask: null,
+  queueLength: 0, queue: [], queuedArticleIds: [], completedCount: 0, failedCount: 0, totalSubmitted: 0,
+  ...extra
+});
+
+function translationUiHarness(fetchImpl) {
+  const h = uiHarness(fetchImpl);
+  h.context.input = uiState();
+  vm.runInContext(`
+    storageState = input;
+    filteredArticles = ['A', 'B'].map(id => ({ id, title: id, titleJa: '', blocks: [], translated: false }));
+    listTotal = 2;
+    startQueuePolling = () => {};
+    refreshArticlesData = async () => {};
+    setupEvents();
+  `, h.context);
+  return h;
+}
+
+test('UI T and both buttons accept other articles while preventing duplicate manual requests', async () => {
+  const posts = [];
+  const h = translationUiHarness(async (url, options) => {
+    if (options?.method === 'POST') {
+      posts.push(url);
+      return Response.json(uiState());
+    }
+    if (url === '/api/queue/status') return Response.json(uiQueueState({
+      isProcessing: true, currentTask: { articleId: 'A', title: 'A' },
+      queueLength: posts.length - 1, queuedArticleIds: posts.length > 1 ? ['B'] : []
+    }));
+    return Response.json({ ...uiState(), article: { id: 'B', blocks: [] } });
+  });
+  const keydown = h.windowListeners.get('keydown');
+  keydown({ key: 'T', target: { tagName: 'BODY' }, preventDefault() {} });
+  await tick();
+  assert.deepEqual(posts, ['/api/articles/A/request-translate']);
+  assert.match(h.elements.get('btn-translate-header').innerHTML, /翻訳中/);
+  await vm.runInContext('selectArticle(1);', h.context);
+  vm.runInContext('actualRenderArticle(filteredArticles[1]);', h.context);
+  assert.equal(h.elements.get('btn-translate-header').disabled, false);
+  await h.elements.get('btn-translate-banner').onclick();
+  await tick();
+  await h.elements.get('btn-translate-header').onclick();
+  keydown({ key: 't', target: { tagName: 'BODY' }, preventDefault() {} });
+  await tick();
+  assert.deepEqual(posts, ['/api/articles/A/request-translate', '/api/articles/B/request-translate']);
+  assert.equal(h.elements.get('btn-translate-header').disabled, true);
+  assert.equal(h.elements.get('btn-translate-banner').disabled, true);
+  assert.match(h.elements.get('btn-translate-header').innerHTML, /翻訳待機中/);
+  vm.runInContext('currentArticleIndex = 0; actualRenderArticle(filteredArticles[0]);', h.context);
+  assert.match(h.elements.get('btn-translate-header').innerHTML, /翻訳中/);
+  await h.elements.get('btn-translate-header').onclick();
+  assert.equal(posts.length, 2);
+  assert.deepEqual(h.alerts, []);
+});
+
+test('UI overlapping submissions are article scoped and failures only release the failed article', async () => {
+  const posts = [];
+  const h = translationUiHarness((url, options) => {
+    assert.equal(options?.method, 'POST');
+    return new Promise(resolve => posts.push({ url, resolve }));
+  });
+  vm.runInContext('checkQueueStatus = async () => {};', h.context);
+  const first = vm.runInContext('requestTranslateArticle()', h.context);
+  await vm.runInContext('requestTranslateArticle()', h.context);
+  vm.runInContext('currentArticleIndex = 1; updateTranslateButtons();', h.context);
+  assert.equal(h.elements.get('btn-translate-header').disabled, false);
+  const second = vm.runInContext('requestTranslateArticle()', h.context);
+  await vm.runInContext('requestTranslateArticle()', h.context);
+  assert.equal(posts.length, 2);
+  posts[0].resolve(Response.json({ error: 'A failed' }, { status: 500 }));
+  await first;
+  assert.equal(h.elements.get('btn-translate-header').disabled, true);
+  assert.match(h.elements.get('btn-translate-header').innerHTML, /追加中/);
+  posts[1].resolve(Response.json(uiState()));
+  await second;
+  assert.equal(vm.runInContext("translationState('A')", h.context), null);
+  assert.equal(vm.runInContext("translationState('B')", h.context), 'queued');
+  assert.equal(h.alerts.length, 1);
+});
+
+test('UI ignores pre-registration polls and releases accepted requests only on fresh status', async () => {
+  const pending = [];
+  const h = translationUiHarness((url, options) => new Promise(resolve => pending.push({ url, options, resolve })));
+  const stalePoll = vm.runInContext('checkQueueStatus()', h.context);
+  const post = vm.runInContext('requestTranslateArticle()', h.context);
+  pending[1].resolve(Response.json(uiState()));
+  await post;
+  pending[0].resolve(Response.json(uiQueueState()));
+  await stalePoll;
+  assert.equal(vm.runInContext("translationState('A')", h.context), 'queued');
+  assert.equal(h.elements.get('btn-translate-header').disabled, true);
+  // requestTranslateArticle started a new poll after the POST completed.
+  pending[2].resolve(Response.json(uiQueueState({ completedCount: 1 })));
+  await tick();
+  assert.equal(vm.runInContext("translationState('A')", h.context), null);
+  assert.equal(h.elements.get('btn-translate-header').disabled, false);
+});
+
+test('UI polls during submission cannot release the sending lock', async () => {
+  let finishPost;
+  const h = translationUiHarness((url, options) => options?.method === 'POST'
+    ? new Promise(resolve => { finishPost = resolve; })
+    : Promise.resolve(Response.json(uiQueueState())));
+  const post = vm.runInContext('requestTranslateArticle()', h.context);
+  await vm.runInContext('checkQueueStatus()', h.context);
+  assert.equal(vm.runInContext("translationState('A')", h.context), 'sending');
+  assert.equal(h.elements.get('btn-translate-header').disabled, true);
+  finishPost(Response.json(uiState()));
+  await post;
+  await tick();
+  assert.equal(vm.runInContext("translationState('A')", h.context), null);
+});
+
+test('UI recognizes long queues and releases completed, failed or timed-out article states', async () => {
+  let state = uiQueueState({
+    isPaused: true, queueLength: 25, queue: Array.from({ length: 20 }, (_, i) => ({ articleId: String(i) })),
+    queuedArticleIds: [...Array.from({ length: 24 }, (_, i) => String(i)), 'A']
+  });
+  let posts = 0;
+  const h = translationUiHarness(async (url, options) => {
+    if (options?.method === 'POST') { posts++; return Response.json(uiState()); }
+    return Response.json(state);
+  });
+  await vm.runInContext('checkQueueStatus()', h.context);
+  assert.equal(h.elements.get('btn-translate-header').disabled, true);
+  await vm.runInContext('requestTranslateArticle()', h.context);
+  assert.equal(posts, 0);
+  for (const result of [{ completedCount: 1 }, { failedCount: 1, lastError: 'send failed' }, { failedCount: 1, lastError: 'timeout' }]) {
+    state = uiQueueState(result);
+    await vm.runInContext('checkQueueStatus()', h.context);
+    assert.equal(h.elements.get('btn-translate-header').disabled, false);
+    vm.runInContext("manualTranslationRequests.set('A', { sending: false });", h.context);
+  }
+});
+
+test('UI cancellation and generation changes ignore delayed POST and poll responses', async () => {
+  for (const reset of ['cancel', 'generation']) {
+    const pending = [];
+    const h = translationUiHarness((url, options) => {
+      if (url === '/api/queue/clear') return Promise.resolve(Response.json(uiState()));
+      return new Promise(resolve => pending.push({ url, options, resolve }));
+    });
+    const post = vm.runInContext('requestTranslateArticle()', h.context);
+    const poll = vm.runInContext('checkQueueStatus()', h.context);
+    if (reset === 'cancel') {
+      await vm.runInContext('cancelQueue()', h.context);
+      pending[2].resolve(Response.json(uiQueueState()));
+      await tick();
+    } else {
+      h.context.nextState = uiState({ storageGeneration: 'next', dataRevision: 'next', sequence: 1 });
+      vm.runInContext('loadArticlePage = async () => {};', h.context);
+      await vm.runInContext('applyStorageState(nextState, dataEpoch, ++dataRequestSequence)', h.context);
+    }
+    pending[0].resolve(Response.json(uiState()));
+    pending[1].resolve(Response.json(uiQueueState({ isProcessing: true, currentTask: { articleId: 'A' } })));
+    await Promise.all([post, poll]);
+    assert.equal(vm.runInContext("translationState('A')", h.context), null);
+    assert.equal(h.elements.get('btn-translate-header').disabled, false);
+    assert.deepEqual(h.alerts, []);
+  }
+});
+
+test('UI delayed cancellation cannot clear requests from a new storage generation', async () => {
+  const pending = [];
+  const h = translationUiHarness((url, options) => new Promise(resolve => pending.push({ url, options, resolve })));
+  const cancel = vm.runInContext('cancelQueue()', h.context);
+  h.context.nextState = uiState({ storageGeneration: 'next', dataRevision: 'next', sequence: 1 });
+  vm.runInContext('loadArticlePage = async () => {};', h.context);
+  await vm.runInContext('applyStorageState(nextState, dataEpoch, ++dataRequestSequence)', h.context);
+  const post = vm.runInContext('requestTranslateArticle()', h.context);
+  pending[0].resolve(Response.json(uiState()));
+  await cancel;
+  assert.equal(vm.runInContext("translationState('A')", h.context), 'sending');
+  pending[1].resolve(Response.json(h.context.nextState));
+  await post;
+  pending[2].resolve(Response.json(uiQueueState({
+    ...h.context.nextState, isProcessing: true, currentTask: { articleId: 'A' }
+  })));
+  await tick();
+  assert.equal(vm.runInContext("translationState('A')", h.context), 'processing');
+  assert.deepEqual(h.alerts, []);
+});
+
+test('UI rejects queue responses missing complete article IDs and preserves storage protections', async () => {
+  const h = translationUiHarness(async () => Response.json({ ...uiQueueState(), queuedArticleIds: undefined }));
+  await vm.runInContext('checkQueueStatus()', h.context);
+  assert.match(h.elements.get('storage-status').textContent, /キューAPIの応答が不正/);
+  for (const field of ['externallyChanged', 'recovery', 'switchRecovery', 'progress', 'restartRequired', 'initializationError']) {
+    h.context.field = field;
+    vm.runInContext('storageState[field] = true; updateTranslateButtons();', h.context);
+    assert.equal(h.elements.get('btn-translate-header').disabled, true);
+    await vm.runInContext('requestTranslateArticle()', h.context);
+    vm.runInContext('delete storageState[field];', h.context);
+    assert.equal(vm.runInContext('manualTranslationRequests.size', h.context), 0);
+  }
 });
 
 test('UI rejects old API and invalid shapes without assigning undefined storage paths', async () => {
@@ -397,18 +660,177 @@ test('UI detail races discard older selections and the body cache stays at three
   assert.equal(vm.runInContext('detailCache.size', h.context), 3);
 });
 
-test('UI data refresh keeps the selected article when it no longer matches the list filter', async () => {
-  const h = uiHarness(async () => new Response(JSON.stringify({
-    ...uiState({ dataRevision: 'next-rev', sequence: 1 }),
-    articles: [{ id: 'newest', title: 'Newest', titleJa: '' }],
-    total: 1, totalInPeriod: 1, translatedInPeriod: 0, nextCursor: null
-  })));
+test('translation completion preserves a selected second-page article and its reading position', async t => {
+  const articles = Array.from({ length: 120 }, (_, index) => ({
+    ...original, id: `id-${String(index).padStart(3, '0')}`
+  }));
+  const api = await harness(t, { articles });
+  const ui = uiHarness(url => api.get(url.slice(1)));
+  ui.context.input = await api.state();
+  await vm.runInContext('applyStorageState(input, dataEpoch, ++dataRequestSequence)', ui.context);
+  await vm.runInContext('loadArticlePage(true)', ui.context);
+  await vm.runInContext('selectArticle(75)', ui.context);
+  assert.equal(ui.drawn.at(-1).id, 'id-075');
+  ui.elements.get('blocks-container').querySelectorAll = () => [{
+    classList: { toggle() {} }, scrollIntoView() { assert.fail('refresh must not scroll the active block into view'); }
+  }];
+  vm.runInContext(`
+    articleBodyWrapper.scrollTop = 640;
+    activeBlockIndex = 0;
+    renderArticle = article => { drawn.push(article); articleBodyWrapper.scrollTop = 0; };
+  `, ui.context);
+  await api.post('api/articles/id-075/request-translate');
+  await api.save(api.requestId(), { articleId: 'id-075' });
+  await tick();
+  ui.context.input = await api.state();
+  await vm.runInContext('applyStorageState(input, dataEpoch, ++dataRequestSequence)', ui.context);
+  assert.equal(ui.drawn.at(-1).id, 'id-075');
+  assert.equal(ui.drawn.at(-1).translated, true);
+  assert.equal(vm.runInContext('filteredArticles.length', ui.context), 100);
+  assert.equal(vm.runInContext('currentArticleIndex', ui.context), 75);
+  assert.equal(vm.runInContext('activeBlockIndex', ui.context), 0);
+  assert.equal(ui.elements.get('article-body-wrapper').scrollTop, 640);
+  assert.equal(ui.elements.get('nav-counter').textContent, '76 / 120');
+  assert.ok(vm.runInContext('nextArticleCursor', ui.context));
+});
+
+test('background refresh preserves navigation performed while the list request is pending', async () => {
+  let finishList;
+  const articles = ['A', 'B', 'C'].map(id => ({ id, title: id, titleJa: '' }));
+  const state = uiState({ dataRevision: 'next', sequence: 1 });
+  const ui = uiHarness(url => {
+    if (url.startsWith('/api/articles?')) return new Promise(resolve => { finishList = resolve; });
+    return Promise.resolve(Response.json({ ...state, article: { id: url.split('/').at(-1) } }));
+  });
+  ui.context.initial = uiState();
+  ui.context.next = state;
+  ui.context.articles = articles;
+  vm.runInContext('storageState = initial; filteredArticles = articles; currentArticleIndex = 1; listTotal = 3;', ui.context);
+  const refresh = vm.runInContext('applyStorageState(next, dataEpoch, ++dataRequestSequence)', ui.context);
+  await vm.runInContext('selectArticle(2)', ui.context);
+  ui.elements.get('article-body-wrapper').scrollTop = 320;
+  finishList(Response.json({
+    ...state, articles, total: 3, totalInPeriod: 3, translatedInPeriod: 1, nextCursor: null
+  }));
+  await refresh;
+  assert.equal(ui.drawn.at(-1).id, 'C');
+  assert.equal(vm.runInContext('currentArticleIndex', ui.context), 2);
+  assert.equal(ui.elements.get('article-body-wrapper').scrollTop, 320);
+});
+
+test('background refresh follows shifted articles across fresh cursors instead of selecting the first row', async () => {
+  const before = Array.from({ length: 50 }, (_, index) => ({ id: String(index), title: String(index) }));
+  const after = [{ id: 'new', title: 'New' }, ...before];
+  const state = uiState({ dataRevision: 'next', sequence: 1 });
+  const requests = [];
+  const ui = uiHarness(async url => {
+    requests.push(url);
+    if (!url.startsWith('/api/articles?')) return Response.json({ ...state, article: { id: '49' } });
+    const cursor = new URLSearchParams(url.split('?')[1]).get('cursor');
+    return Response.json({
+      ...state, articles: cursor ? after.slice(50) : after.slice(0, 50),
+      total: 51, totalInPeriod: 51, translatedInPeriod: 1, nextCursor: cursor ? null : 'new-cursor'
+    });
+  });
+  ui.context.initial = uiState();
+  ui.context.next = state;
+  ui.context.before = before;
+  vm.runInContext('storageState = initial; filteredArticles = before; currentArticleIndex = 49;', ui.context);
+  await vm.runInContext('applyStorageState(next, dataEpoch, ++dataRequestSequence)', ui.context);
+  assert.equal(ui.drawn.at(-1).id, '49');
+  assert.equal(vm.runInContext('currentArticleIndex', ui.context), 50);
+  assert.match(requests.filter(url => url.startsWith('/api/articles?'))[1], /cursor=new-cursor/);
+});
+
+test('a translated article removed by the status filter stays open and reloads in place', async () => {
+  for (const index of [2, 3]) {
+    const before = ['A', 'B', 'C', 'D'].map(id => ({ id, title: id }));
+    const after = before.filter((_, position) => position !== index);
+    const state = uiState({ dataRevision: 'next', sequence: 1 });
+    const ui = uiHarness(async url => url.startsWith('/api/articles?')
+      ? Response.json({ ...state, articles: after, total: 3, totalInPeriod: 4, translatedInPeriod: 1, nextCursor: null })
+      : Response.json({ ...state, article: { id: url.split('/').at(-1), translated: true } }));
+    ui.context.initial = uiState();
+    ui.context.next = state;
+    ui.context.before = before;
+    ui.context.index = index;
+    vm.runInContext('storageState = initial; filteredArticles = before; currentArticleIndex = index; currentArticleId = before[index].id; currentArticleSummary = before[index];', ui.context);
+    ui.elements.get('status-filter').value = 'untranslated';
+    ui.elements.get('article-body-wrapper').scrollTop = 640;
+    await vm.runInContext('applyStorageState(next, dataEpoch, ++dataRequestSequence)', ui.context);
+    assert.equal(ui.drawn.at(-1).id, before[index].id);
+    assert.equal(ui.drawn.at(-1).translated, true);
+    assert.equal(vm.runInContext('currentArticleIndex', ui.context), -1);
+    assert.equal(vm.runInContext('currentArticleId', ui.context), before[index].id);
+    assert.equal(ui.elements.get('article-body-wrapper').scrollTop, 640);
+  }
+});
+
+test('refresh does not load every filtered page when the selected article no longer matches status', async () => {
+  const rows = Array.from({ length: 50 }, (_, index) => ({ id: `row-${index}`, title: `Row ${index}` }));
+  const listRequests = [];
+  const state = uiState({ dataRevision: 'next', sequence: 1 });
+  const ui = uiHarness(async url => {
+    if (url.startsWith('/api/articles?')) {
+      listRequests.push(url);
+      return Response.json({
+        ...state, articles: rows, total: 101, totalInPeriod: 101, translatedInPeriod: 1, nextCursor: 'next-page'
+      });
+    }
+    return Response.json({ ...state, article: { id: 'selected', translated: true } });
+  });
+  ui.context.initial = uiState();
+  ui.context.next = state;
+  ui.context.rows = rows;
+  vm.runInContext(`
+    storageState = initial;
+    allArticles = filteredArticles = [...rows.slice(0, 3), { id: 'selected', title: 'Selected' }];
+    currentArticleIndex = 3;
+    currentArticleId = 'selected';
+    currentArticleSummary = filteredArticles[3];
+  `, ui.context);
+  ui.elements.get('status-filter').value = 'untranslated';
+
+  await vm.runInContext('applyStorageState(next, dataEpoch, ++dataRequestSequence)', ui.context);
+
+  assert.equal(listRequests.length, 1);
+  assert.equal(vm.runInContext('currentArticleId', ui.context), 'selected');
+  assert.equal(vm.runInContext('currentArticleIndex', ui.context), -1);
+  assert.equal(ui.drawn.at(-1).translated, true);
+});
+
+test('a superseded detail response cannot reset the newer article reading position', async () => {
+  const pending = new Map();
+  const ui = uiHarness(url => new Promise(resolve => { pending.set(url, resolve); }));
+  ui.context.input = uiState();
+  vm.runInContext("storageState = input; filteredArticles = ['A', 'B'].map(id => ({id, title: id}));", ui.context);
+  const first = vm.runInContext('selectArticle(0)', ui.context);
+  const second = vm.runInContext('selectArticle(1)', ui.context);
+  pending.get('/api/articles/B')(Response.json({ ...uiState(), article: { id: 'B' } }));
+  await second;
+  ui.elements.get('article-body-wrapper').scrollTop = 400;
+  pending.get('/api/articles/A')(Response.json({ ...uiState(), article: { id: 'A' } }));
+  await first;
+  assert.equal(ui.drawn.at(-1).id, 'B');
+  assert.equal(ui.elements.get('article-body-wrapper').scrollTop, 400);
+});
+
+test('UI data refresh keeps and reloads the selected article when it leaves the active filter', async () => {
+  const h = uiHarness(async url => new Response(JSON.stringify(url.startsWith('/api/articles/')
+    ? { ...uiState({ dataRevision: 'next-rev', sequence: 1 }), article: { id: 'selected', translated: true } }
+    : {
+      ...uiState({ dataRevision: 'next-rev', sequence: 1 }),
+      articles: [],
+      total: 0, totalInPeriod: 0, translatedInPeriod: 0, nextCursor: null
+    })));
   h.context.oldState = uiState({ dataRevision: 'old-rev' });
   vm.runInContext(`
     storageState = oldState;
     filteredArticles = [{ id: 'selected', title: 'Selected', titleJa: '' }];
     currentArticleIndex = 0;
     currentArticleId = 'selected';
+    currentArticleSummary = filteredArticles[0];
+    articleBodyWrapper.scrollTop = 90;
   `, h.context);
   h.context.input = uiState({ dataRevision: 'next-rev', sequence: 1 });
 
@@ -416,7 +838,9 @@ test('UI data refresh keeps the selected article when it no longer matches the l
 
   assert.equal(vm.runInContext('currentArticleId', h.context), 'selected');
   assert.equal(vm.runInContext('currentArticleIndex', h.context), -1);
-  assert.equal(h.drawn.length, 0);
+  assert.equal(h.drawn.at(-1).translated, true);
+  assert.equal(h.elements.get('article-body-wrapper').scrollTop, 90);
+  assert.equal(h.elements.get('nav-counter').textContent, '— / 0');
 });
 
 test('UI data refresh keeps loaded pages and re-renders the open article in place', async () => {
