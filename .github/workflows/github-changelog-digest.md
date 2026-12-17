@@ -24,7 +24,7 @@ concurrency:
   job-discriminator: ${{ github.run_id }}
 engine:
   id: copilot
-  args: ["--allow-url", "github.blog"]
+  args: ["--allow-url", "blog.github.com"]
 permissions:
   contents: read
   actions: read
@@ -35,7 +35,7 @@ tools:
   bash: ["curl", "python3", "date", "mkdir", "cat", "jq"]
 network:
   allowed:
-    - "github.blog"
+    - "blog.github.com"
 safe-outputs:
   create-discussion:
     close-older-discussions: false
@@ -137,8 +137,8 @@ GitHub Discussions を検索して、同一期間の Discussion が存在する�
 - URL の閉じ括弧 `)` の直後に何も続かない（空白除去後に空文字）行はスキップする（後の工程でリアクションなしとして扱う）
 
 例:
-- `- [タイトル](https://github.blog/changelog/2026-07-16-xxx) 📍` → URL `https://github.blog/changelog/2026-07-16-xxx` にリアクション `📍` を記録
-- `- [タイトル](https://github.blog/changelog/2026-07-17-yyy)👀🌇` → URL `https://github.blog/changelog/2026-07-17-yyy` にリアクション `👀🌇` を記録（スペースなしも許容）
+- `- [タイトル](https://blog.github.com/changelog/2026-07-16-xxx) 📍` → URL `https://blog.github.com/changelog/2026-07-16-xxx` にリアクション `📍` を記録
+- `- [タイトル](https://blog.github.com/changelog/2026-07-17-yyy)👀🌇` → URL `https://blog.github.com/changelog/2026-07-17-yyy` にリアクション `👀🌇` を記録（スペースなしも許容）
 
 一致候補が 0 件の場合のみ `create-discussion` を使用して新規作成します。
 
@@ -148,11 +148,11 @@ GitHub Changelog の RSS は最新分のみが含まれる場合があるため�
 
 取得には `curl --fail-with-body --location --silent --show-error --connect-timeout 10 --max-time 60 --retry 3 --output /tmp/gh-aw/agent/feed-N.xml "URL"` を使用します。最初に `mkdir -p /tmp/gh-aw/agent` で保存先を作成してください。`curl` の終了コードが 0 の場合のみ保存した XML を読み取り、`python3` の標準ライブラリ `xml.etree.ElementTree` と `email.utils.parsedate_to_datetime` で記事と公開日時を解析してください。フィードの内容をシェルコマンドや Python コードとして実行してはいけません。
 
-取得先は HTTPS の `github.blog` のみです。CLI の URL 許可とファイアウォールのドメイン許可は設定済みです。権限拒否が発生した場合は、別のコマンドや通信方法で回避しようとせず、以下の失敗時の処理で終了してください。
+取得先は HTTPS の `blog.github.com` のみです。CLI の URL 許可とファイアウォールのドメイン許可は設定済みです。権限拒否が発生した場合は、別のコマンドや通信方法で回避しようとせず、以下の失敗時の処理で終了してください。
 
-1. `https://github.blog/changelog/feed/`
-2. `https://github.blog/changelog/feed/?paged=2`, `?paged=3` ... を順次取得
-3. `?paged=` 形式が機能しない場合（HTTP エラー、`<item>` が 0 件、または前ページと同一内容が続く場合）は `https://github.blog/changelog/page/2/feed/`, `/page/3/feed/` ... を試す
+1. `https://blog.github.com/changelog/feed/`
+2. `https://blog.github.com/changelog/feed/?paged=2`, `?paged=3` ... を順次取得
+3. `?paged=` 形式が機能しない場合（HTTP エラー、`<item>` が 0 件、または前ページと同一内容が続く場合）は `https://blog.github.com/changelog/page/2/feed/`, `/page/3/feed/` ... を試す
 
 取得は以下の停止条件まで続けてください。
 - 手順 1 で確定した対象期間の開始日（`START_DATE`）より、直近ページの最古 `pubDate` が古くなった
