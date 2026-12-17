@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { fetchChangelogArticles, fetchAndSaveChangelog, mergeChangelogArticles } from './fetch-changelog.mjs';
+import { cleanHtmlToParagraphs, fetchChangelogArticles, fetchAndSaveChangelog, mergeChangelogArticles } from './fetch-changelog.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const extensionFile = path.join(root, '.github', 'extensions', 'changelog-reader', 'extension.mjs');
@@ -16,7 +16,7 @@ const original = {
   translated: false, category: 'Actions',
   blocks: [{ id: 'b_0', tag: 'p', en: '<p>Test content</p>', enText: 'Test content', ja: '' }]
 };
-const item = `<item><title>Test update</title><link>https://github.blog/changelog/test-update/</link>
+const item = `<item><title>Test update</title><link>https://blog.github.com/changelog/test-update/</link>
 <pubDate>${new Date().toUTCString()}</pubDate>
 <content:encoded><![CDATA[<p>Test content</p>]]></content:encoded></item>`;
 const feed = (items = item) => `<?xml version="1.0"?><rss version="2.0"><channel>${items}</channel></rss>`;
@@ -160,10 +160,20 @@ for (const [name, respond, expected] of [
 
 test('RSS parser deduplicates overlapping pages and accepts later 404 only as terminator', async t => {
   let calls = 0;
-  t.mock.method(globalThis, 'fetch', () => ++calls <= 2 ? response(feed()) : new Response('', { status: 404 }));
+  const urls = [];
+  t.mock.method(globalThis, 'fetch', url => {
+    urls.push(String(url));
+    return ++calls <= 2 ? response(feed()) : new Response('', { status: 404 });
+  });
   const articles = await fetchChangelogArticles();
   assert.equal(articles.length, 1);
   assert.equal(calls, 3);
+  assert.deepEqual(urls, [
+    'https://blog.github.com/changelog/feed/?paged=1',
+    'https://blog.github.com/changelog/feed/?paged=2',
+    'https://blog.github.com/changelog/feed/?paged=3'
+  ]);
+  assert.equal(articles[0].link, 'https://blog.github.com/changelog/test-update/');
 });
 
 test('changed original invalidates only the matching block translation and preserves history', () => {
@@ -174,6 +184,45 @@ test('changed original invalidates only the matching block translation and prese
   assert.equal(merged.find(value => value.id === original.id).translated, false);
   assert.equal(merged.find(value => value.id === original.id).blocks[0].ja, '');
   assert.equal(merged.find(value => value.id === 'archived').blocks[0].ja, 'Existing');
+});
+
+test('RSS text decodes HTML entities and keeps translations when entity encoding changes', () => {
+  const [parsed] = cleanHtmlToParagraphs('<p>We&rsquo;re ready &mdash; today &#x2019; &rarr; fa&ccedil;ade</p>');
+  assert.equal(parsed.enText, 'We’re ready — today ’ → façade');
+
+  const existing = {
+    ...original,
+    title: 'OpenAI&#8217;s API &amp; tools',
+    translated: true,
+    titleJa: '翻訳済み',
+    blocks: [{ ...original.blocks[0], enText: 'We&rsquo;re ready &mdash; today &rarr; fa&ccedil;ade', ja: '翻訳文' }]
+  };
+  const refreshed = {
+    ...original,
+    title: 'OpenAI’s API & tools',
+    blocks: [{ ...original.blocks[0], enText: 'We’re ready — today → façade' }]
+  };
+  const [merged] = mergeChangelogArticles([existing], [refreshed]);
+  assert.equal(merged.titleJa, '翻訳済み');
+  assert.equal(merged.blocks[0].ja, '翻訳文');
+  assert.equal(merged.translated, true);
+});
+
+test('inserted block keeps translations of unchanged blocks that shifted position', () => {
+  const block = (i, text, ja = '') => ({ ...original.blocks[0], id: `b_${i}`, en: text, enText: text, ja });
+  const existing = { ...original, translated: true, titleJa: 'T', blocks: [block(0, 'A', 'a'), block(1, 'B', 'b')] };
+  const refreshed = { ...original, titleJa: '', blocks: [block(0, 'A'), block(1, 'NEW'), block(2, 'B')] };
+  const [merged] = mergeChangelogArticles([existing], [refreshed]);
+  assert.deepEqual(merged.blocks.map(value => value.ja), ['a', '', 'b']);
+  assert.equal(merged.translated, false);
+});
+
+test('duplicate block text retains translations by occurrence order', () => {
+  const block = (i, ja = '') => ({ ...original.blocks[0], id: `b_${i}`, enText: 'Repeated text', ja });
+  const existing = { ...original, blocks: [block(0), block(1, 'Second translation')] };
+  const refreshed = { ...original, blocks: [block(0), block(1)] };
+  const [merged] = mergeChangelogArticles([existing], [refreshed]);
+  assert.deepEqual(merged.blocks.map(value => value.ja), ['', 'Second translation']);
 });
 
 test('CLI writes monthly data in the explicit directory and leaves global settings alone', async t => {

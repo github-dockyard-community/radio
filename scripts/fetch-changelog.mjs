@@ -7,6 +7,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 const dataDir = path.join(rootDir, 'data');
+const CHANGELOG_FEED_URL = 'https://blog.github.com/changelog/feed/';
 
 // Category mapping based on github-changelog-digest
 const CATEGORY_MAP = [
@@ -36,6 +37,40 @@ export function mapCategory(categories, title) {
   return 'Miscellaneous';
 }
 
+const HTML_ENTITIES = {
+  amp: '&',
+  apos: "'",
+  bull: '•',
+  ccedil: 'ç',
+  copy: '©',
+  gt: '>',
+  hellip: '…',
+  ldquo: '“',
+  lsquo: '‘',
+  lt: '<',
+  mdash: '—',
+  nbsp: '\u00a0',
+  ndash: '–',
+  quot: '"',
+  rarr: '→',
+  reg: '®',
+  rdquo: '”',
+  rsquo: '’',
+  trade: '™'
+};
+
+function decodeHtmlEntities(text) {
+  return text.replace(/&(#(?:x[0-9a-f]+|\d+)|[a-z][a-z\d]+);/gi, (entity, value) => {
+    if (value[0] !== '#') return HTML_ENTITIES[value.toLowerCase()] ?? entity;
+    const codePoint = value[1].toLowerCase() === 'x'
+      ? Number.parseInt(value.slice(2), 16)
+      : Number.parseInt(value.slice(1), 10);
+    if (!Number.isInteger(codePoint) || codePoint < 0 || codePoint > 0x10ffff ||
+        (codePoint >= 0xd800 && codePoint <= 0xdfff)) return entity;
+    return String.fromCodePoint(codePoint);
+  });
+}
+
 export function cleanHtmlToParagraphs(html) {
   if (!html) return [];
   let body = html
@@ -57,7 +92,7 @@ export function cleanHtmlToParagraphs(html) {
     blocks.push({
       tag,
       enHtml: content,
-      enText: content.replace(/<[^>]+>/g, '').trim()
+      enText: decodeHtmlEntities(content.replace(/<[^>]+>/g, '')).trim()
     });
   }
   return blocks;
@@ -67,11 +102,18 @@ export function mergeChangelogArticles(existingArticles, refreshedArticles) {
   const existingById = new Map(existingArticles.map(article => [article.id, article]));
   const refreshedById = new Map(refreshedArticles.map(article => {
     const existing = existingById.get(article.id);
-    const existingBlocks = new Map((existing?.blocks || []).map(block => [block.id, block]));
-    const titleJa = existing?.title === article.title ? existing.titleJa : '';
+    // Match by content so inserted or removed blocks don't shift translations.
+    const normalize = text => decodeHtmlEntities(String(text ?? '')).replace(/\s+/g, ' ').trim();
+    const previousByText = new Map();
+    for (const block of existing?.blocks || []) {
+      const key = normalize(block.enText);
+      if (!previousByText.has(key)) previousByText.set(key, []);
+      previousByText.get(key).push(block.ja);
+    }
+    const titleJa = normalize(existing?.title) === normalize(article.title) ? existing.titleJa || '' : '';
     const blocks = article.blocks.map(block => {
-      const previous = existingBlocks.get(block.id);
-      return { ...block, ja: previous?.enText === block.enText ? previous.ja : '' };
+      const ja = previousByText.get(normalize(block.enText))?.shift() || '';
+      return { ...block, ja };
     });
     return [article.id, {
       ...article,
@@ -106,7 +148,7 @@ export async function fetchChangelogArticles({
   let keepFetching = true;
 
   while (keepFetching && page <= maxPages) {
-    const url = `https://github.blog/changelog/feed/?paged=${page}`;
+    const url = `${CHANGELOG_FEED_URL}?paged=${page}`;
     if (verbose) console.log(`[Changelog fetch] Page ${page}...`);
 
     let res;
