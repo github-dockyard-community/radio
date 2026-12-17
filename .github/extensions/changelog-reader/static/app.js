@@ -277,11 +277,19 @@ async function loadData() {
 
 async function refreshArticles() {
   if (!btnRefreshArticles || !refreshStatus || storageChanging || storageDialog?.open) return;
+  if (!confirm('最新記事一覧を更新する前に、保存先から対訳データを再読み込みします。\n再読み込み後にRSSから最新記事を取得しますか？')) return;
 
   btnRefreshArticles.disabled = true;
   refreshStatus.hidden = false;
-  refreshStatus.textContent = 'RSSから最新記事を取得しています…';
   refreshStatus.classList.remove('refresh-error');
+  refreshStatus.textContent = '保存先から再読み込みしています…';
+  if (!await reloadStorage()) {
+    refreshStatus.textContent = '保存先を再読み込みできなかったため、更新を中止しました。';
+    refreshStatus.classList.add('refresh-error');
+    btnRefreshArticles.disabled = storageChanging || Boolean(storageState?.externallyChanged || storageState?.recovery);
+    return;
+  }
+  refreshStatus.textContent = 'RSSから最新記事を取得しています…';
   const epoch = dataEpoch;
   const requestSequence = ++dataRequestSequence;
 
@@ -862,15 +870,17 @@ async function confirmStorageSwitch(choice) {
 }
 
 async function reloadStorage() {
-  if (storageChanging || !storageState) return;
+  if (storageChanging || !storageState) return false;
   storageChanging = true;
   ++dataEpoch;
   try {
     const value = await postApi('/api/storage/reload', { storageGeneration: storageState.storageGeneration });
     storageChanging = false;
     await applyStorageState(value, dataEpoch, ++dataRequestSequence);
+    return true;
   } catch (error) {
     setStorageStatus(`再読み込みできませんでした: ${error.message}`, true);
+    return false;
   } finally { storageChanging = false; }
 }
 
