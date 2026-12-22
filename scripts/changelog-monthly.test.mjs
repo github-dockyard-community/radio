@@ -206,6 +206,21 @@ test('explicit search finds unvisited Japanese body text, supports cancel, and i
   assert.equal(store.searchStatus(changed.id).status, 'error');
 });
 
+test('explicit search matches article URLs on blog.github.com', async t => {
+  const f = fixture(t);
+  marker(f.directory);
+  const url = 'https://blog.github.com/changelog/test-update/';
+  write(f.directory, '2026-09.json', [article('2026-09', 'test-update', { link: url })]);
+  const store = f.store();
+  await store.init();
+
+  const job = store.startSearch({ ...store.responseContext(), query: url, period: 'all-time' });
+  while (store.searchStatus(job.id).status === 'running') await new Promise(setImmediate);
+
+  assert.equal(store.searchStatus(job.id).status, 'completed');
+  assert.deepEqual(store.list({ period: 'all-time', searchId: job.id }).articles.map(value => value.id), ['test-update']);
+});
+
 test('full replacement removes destination-only months but preserves source and unrelated files', async t => {
   const f = fixture(t);
   marker(f.directory);
