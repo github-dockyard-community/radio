@@ -1139,7 +1139,7 @@ async function runSearch() {
     }
     activeSearchJobId = job.id;
     while (job.status === 'running') {
-      searchStatus.textContent = `本文・訳文を検索中 ${job.completed} / ${job.total}か月 · ${job.matches}件一致（途中経過）`;
+      searchStatus.textContent = `本文・訳文・URLを検索中 ${job.completed} / ${job.total}か月 · ${job.matches}件一致（途中経過）`;
       await new Promise(resolve => setTimeout(resolve, 150));
       if (epoch !== searchEpoch) return;
       const response = await fetch(`/api/search?id=${encodeURIComponent(job.id)}`);

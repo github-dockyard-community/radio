@@ -471,7 +471,7 @@ export class MonthlyStorage {
         if (digest(bytes) !== this.months[month]?.revision) throw new StorageError(`検索中に更新されました: ${month}`);
         const articles = validateMonth(JSON.parse(bytes.toString("utf8")), month);
         for (const article of articles) {
-          if (allowed.has(article.id) && [article.title, article.titleJa, ...article.blocks.flatMap(block => [block.enText, block.ja])]
+          if (allowed.has(article.id) && [article.title, article.titleJa, article.link, ...article.blocks.flatMap(block => [block.enText, block.ja])]
             .some(text => (text || "").toLowerCase().includes(job.query))) job.results.add(article.id);
         }
         job.completed++;
