@@ -9,7 +9,7 @@
 `.github/workflows/github-changelog-digest.md` が RSS を取得し、対象期間のダイジェストを Discussions に作成・更新します。
 
 - RSS は `curl` で取得します。Copilot CLI のオフラインモードではネイティブの `web-fetch` は利用できません。
-- CLI の `engine.args` による `--allow-url blog.github.com` と、ファイアウォールの `network.allowed` による `blog.github.com` の許可は両方必要です。どちらも許可対象をこのホストに限定しています。
+- CLI の `engine.args` によるページ1〜12のRSS URL一覧と、ファイアウォールの `network.allowed` による `blog.github.com` の許可は両方必要です。CLI側は取得対象URLを最大12ページに限定し、ファイアウォールはホスト全体を許可します。
 - 取得・解析に失敗した場合は `missing_tool` / `missing_data` safe-output で詳細を報告し、Discussion は新規作成・更新しません。既存の記事一覧とリアクションを保持します。Actions の成功表示だけでなく、実行サマリーのエラー報告も確認してください。
 
 ワークフローを変更した際は、gh-aw CLI を更新してから lock ファイルを再生成し、ソースと一緒にコミットします。このワークフローの生成には **gh-aw v0.92.0** を使用しています。
