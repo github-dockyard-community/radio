@@ -24,7 +24,7 @@ concurrency:
   job-discriminator: ${{ github.run_id }}
 engine:
   id: copilot
-  args: ["--allow-url", "github.blog"]
+  args: ["--allow-url", "blog.github.com"]
 permissions:
   contents: read
   actions: read
@@ -35,7 +35,7 @@ tools:
   bash: ["curl", "python3", "date", "mkdir", "cat", "jq"]
 network:
   allowed:
-    - "github.blog"
+    - "blog.github.com"
 safe-outputs:
   create-discussion:
     close-older-discussions: false
@@ -132,13 +132,15 @@ GitHub Discussions を検索して、同一期間の Discussion が存在する�
 
 **リアクション抽出の手順**:
 - 本文の各行を走査し、`- [任意のテキスト](URL)` の形式で始まる行を探す
+- 抽出した URL を解析し、ホスト名が `github.blog` の場合のみ `blog.github.com` に置き換えて正規化し、リアクション対応表のキーにする。パス・クエリ・フラグメントは変更せず、他のホスト名は置き換えない。RSS の記事リンクにも同じ正規化を適用してから照合する
 - URL の閉じ括弧 `)` の後ろに続く**同行の文字列すべて**を取り出し、前後の空白を除去した上で値として記録する（スペースの有無は問わない）
 - 絵文字の種類は問わず、将来追加されたものも含めてすべて保持する
 - URL の閉じ括弧 `)` の直後に何も続かない（空白除去後に空文字）行はスキップする（後の工程でリアクションなしとして扱う）
 
 例:
-- `- [タイトル](https://github.blog/changelog/2026-07-16-xxx) 📍` → URL `https://github.blog/changelog/2026-07-16-xxx` にリアクション `📍` を記録
-- `- [タイトル](https://github.blog/changelog/2026-07-17-yyy)👀🌇` → URL `https://github.blog/changelog/2026-07-17-yyy` にリアクション `👀🌇` を記録（スペースなしも許容）
+- `- [タイトル](https://blog.github.com/changelog/2026-07-16-xxx) 📍` → URL `https://blog.github.com/changelog/2026-07-16-xxx` にリアクション `📍` を記録
+- `- [タイトル](https://blog.github.com/changelog/2026-07-17-yyy)👀🌇` → URL `https://blog.github.com/changelog/2026-07-17-yyy` にリアクション `👀🌇` を記録（スペースなしも許容）
+- `- [タイトル](https://github.blog/changelog/2026-07-16-xxx) 📍` → 正規化した URL `https://blog.github.com/changelog/2026-07-16-xxx` にリアクション `📍` を記録し、RSS の同じ記事に引き継ぐ
 
 一致候補が 0 件の場合のみ `create-discussion` を使用して新規作成します。
 
@@ -148,17 +150,17 @@ GitHub Changelog の RSS は最新分のみが含まれる場合があるため�
 
 取得には `curl --fail-with-body --location --silent --show-error --connect-timeout 10 --max-time 60 --retry 3 --output /tmp/gh-aw/agent/feed-N.xml "URL"` を使用します。最初に `mkdir -p /tmp/gh-aw/agent` で保存先を作成してください。`curl` の終了コードが 0 の場合のみ保存した XML を読み取り、`python3` の標準ライブラリ `xml.etree.ElementTree` と `email.utils.parsedate_to_datetime` で記事と公開日時を解析してください。フィードの内容をシェルコマンドや Python コードとして実行してはいけません。
 
-取得先は HTTPS の `github.blog` のみです。CLI の URL 許可とファイアウォールのドメイン許可は設定済みです。権限拒否が発生した場合は、別のコマンドや通信方法で回避しようとせず、以下の失敗時の処理で終了してください。
+取得先は HTTPS の `blog.github.com` のみです。CLI の URL 許可とファイアウォールのドメイン許可は設定済みです。権限拒否が発生した場合は、別のコマンドや通信方法で回避しようとせず、以下の失敗時の処理で終了してください。
 
-1. `https://github.blog/changelog/feed/`
-2. `https://github.blog/changelog/feed/?paged=2`, `?paged=3` ... を順次取得
-3. `?paged=` 形式が機能しない場合（HTTP エラー、`<item>` が 0 件、または前ページと同一内容が続く場合）は `https://github.blog/changelog/page/2/feed/`, `/page/3/feed/` ... を試す
+1. `https://blog.github.com/changelog/feed/`
+2. `https://blog.github.com/changelog/feed/?paged=2`, `?paged=3` ... を順次取得
+3. `?paged=` 形式が機能しない場合（HTTP エラー、`<item>` が 0 件、または前ページと同一内容が続く場合）は `https://blog.github.com/changelog/page/2/feed/`, `/page/3/feed/` ... を試す
 
 取得は以下の停止条件まで続けてください。
 - 手順 1 で確定した対象期間の開始日（`START_DATE`）より、直近ページの最古 `pubDate` が古くなった
 - または最大 12 ページ取得した
 
-各ページの `<item>` を結合し、`link` をキーに重複除去します。
+各ページの `<item>` の `link` を手順 2 と同じルールで正規化してから結合し、正規化した `link` をキーに重複除去します。以降の照合と本文生成にもこの正規化したリンクを使用してください。
 
 取得に失敗した場合（HTTP エラー、XML 解析エラー、権限拒否等）:
 - 対象期間、取得先 URL、エラー内容（curl の終了コード、HTTP ステータスコードが得られた場合はその値）を記録します
@@ -260,7 +262,7 @@ GitHub Changelogの各記事をカテゴリに分け、リアクション振り�
 
 - 記事リストの基本形式は `- [タイトル](URL)` です
 - **新規作成時**（既存 Discussion がなかった場合）: リアクションは付与しないでください
-- **更新時**（既存 Discussion があった場合）: 手順 2 で作成したリアクション対応表を参照し、同一 URL に記録されたリアクションがあれば行末に付与してください（形式: `- [タイトル](URL) リアクション文字列`）。リアクション対応表にない URL はリアクションなしのままにしてください
+- **更新時**（既存 Discussion があった場合）: 手順 2 で作成したリアクション対応表を参照し、正規化後の同一 URL に記録されたリアクションがあれば行末に付与してください（形式: `- [タイトル](URL) リアクション文字列`）。リアクション対応表にない URL はリアクションなしのままにしてください
 - `**最終更新**` には現在の UTC 日時（`YYYY-MM-DD HH:MM UTC` 形式）を記載します
 - `**記事総数**` には対象期間の全記事数を記載します
 
