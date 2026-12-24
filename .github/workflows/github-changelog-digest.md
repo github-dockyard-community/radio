@@ -24,7 +24,9 @@ concurrency:
   job-discriminator: ${{ github.run_id }}
 engine:
   id: copilot
-  args: ["--allow-url", "blog.github.com"]
+  args:
+    - --allow-url
+    - "https://blog.github.com/changelog/feed/,https://blog.github.com/changelog/feed/?paged=2,https://blog.github.com/changelog/feed/?paged=3,https://blog.github.com/changelog/feed/?paged=4,https://blog.github.com/changelog/feed/?paged=5,https://blog.github.com/changelog/feed/?paged=6,https://blog.github.com/changelog/feed/?paged=7,https://blog.github.com/changelog/feed/?paged=8,https://blog.github.com/changelog/feed/?paged=9,https://blog.github.com/changelog/feed/?paged=10,https://blog.github.com/changelog/feed/?paged=11,https://blog.github.com/changelog/feed/?paged=12,https://blog.github.com/changelog/page/2/feed/,https://blog.github.com/changelog/page/3/feed/,https://blog.github.com/changelog/page/4/feed/,https://blog.github.com/changelog/page/5/feed/,https://blog.github.com/changelog/page/6/feed/,https://blog.github.com/changelog/page/7/feed/,https://blog.github.com/changelog/page/8/feed/,https://blog.github.com/changelog/page/9/feed/,https://blog.github.com/changelog/page/10/feed/,https://blog.github.com/changelog/page/11/feed/,https://blog.github.com/changelog/page/12/feed/"
 permissions:
   contents: read
   actions: read
